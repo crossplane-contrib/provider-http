@@ -25,6 +25,13 @@ var (
 	// len(dataStore) reuses ids after a delete, which lets concurrently tested
 	// resources observe each other's users.
 	nextUserID atomic.Int64
+
+	// Locks model a device that refuses a configuration change once with
+	// 409 lock-denied (e.g. Cisco IOS XE) and accepts it when it is sent again.
+	// Each distinct "revision" of a lock is refused exactly once.
+	locks          = make(map[string]map[string]interface{})
+	refusedLockRev = make(map[string]bool)
+	locksMu        sync.Mutex
 )
 
 // snapshotUser copies a user so it can be serialized after the lock is released.
@@ -228,6 +235,72 @@ func errorEndpoint(w http.ResponseWriter, r *http.Request) {
 	writeJSONResponse(w, Response{Error: "internal server error"}, http.StatusInternalServerError)
 }
 
+// PUT /v1/locks/{lock_id} - Refuses the first PUT of each body "revision"
+// with 409 lock-denied, then stores the body: 201 when new, 200 otherwise.
+// verify-lock-denied-retry.sh times the gap between the refusal and the retry.
+func putLock(w http.ResponseWriter, r *http.Request) {
+	lockID := mux.Vars(r)["lock_id"]
+
+	var body map[string]interface{}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErrorResponse(w, fmt.Sprintf("Invalid JSON: %v", err), http.StatusBadRequest)
+		return
+	}
+	refusalKey := fmt.Sprintf("%s\x00%v", lockID, body["revision"])
+
+	locksMu.Lock()
+	if !refusedLockRev[refusalKey] {
+		refusedLockRev[refusalKey] = true
+		locksMu.Unlock()
+		writeErrorResponse(w, "lock-denied", http.StatusConflict)
+		return
+	}
+	_, existed := locks[lockID]
+	locks[lockID] = body
+	stored := snapshotUser(body)
+	locksMu.Unlock()
+
+	status := http.StatusCreated
+	if existed {
+		status = http.StatusOK
+	}
+	writeJSONResponse(w, stored, status)
+}
+
+// GET /v1/locks/{lock_id}
+func getLock(w http.ResponseWriter, r *http.Request) {
+	lockID := mux.Vars(r)["lock_id"]
+
+	locksMu.Lock()
+	body, exists := locks[lockID]
+	if exists {
+		body = snapshotUser(body)
+	}
+	locksMu.Unlock()
+
+	if !exists {
+		writeErrorResponse(w, "lock not found", http.StatusNotFound)
+		return
+	}
+	writeJSONResponse(w, body, http.StatusOK)
+}
+
+// DELETE /v1/locks/{lock_id}
+func deleteLock(w http.ResponseWriter, r *http.Request) {
+	lockID := mux.Vars(r)["lock_id"]
+
+	locksMu.Lock()
+	_, exists := locks[lockID]
+	delete(locks, lockID)
+	locksMu.Unlock()
+
+	if !exists {
+		writeErrorResponse(w, "lock not found", http.StatusNotFound)
+		return
+	}
+	writeJSONResponse(w, Response{Message: "lock deleted"}, http.StatusOK)
+}
+
 // GET /v1/resource/{resource_id} - Returns 404 for testing allowedStatusCodes
 func checkResource(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
@@ -267,6 +340,11 @@ func newRouter() *mux.Router {
 	// see the other's retries.
 	r.HandleFunc("/v1/error", requireAuthorization(errorEndpoint)).Methods("POST")
 	r.HandleFunc("/v1/error/{error_id}", requireAuthorization(errorEndpoint)).Methods("POST")
+
+	// Lock routes: each body "revision" is refused once with 409 lock-denied.
+	r.HandleFunc("/v1/locks/{lock_id}", requireAuthorization(putLock)).Methods("PUT")
+	r.HandleFunc("/v1/locks/{lock_id}", requireAuthorization(getLock)).Methods("GET")
+	r.HandleFunc("/v1/locks/{lock_id}", requireAuthorization(deleteLock)).Methods("DELETE")
 
 	// Resource check route (returns 404) - with authorization
 	r.HandleFunc("/v1/resource/{resource_id}", requireAuthorization(checkResource)).Methods("GET")

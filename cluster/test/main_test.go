@@ -151,3 +151,38 @@ func TestErrorEndpointPaths(t *testing.T) {
 		}
 	}
 }
+
+// TestLockRefusesEachRevisionOnce asserts the lock endpoint refuses the first
+// PUT of every revision with 409 and accepts the repeat, which is what
+// verify-lock-denied-retry.sh relies on for both CREATE and UPDATE.
+func TestLockRefusesEachRevisionOnce(t *testing.T) {
+	router := newRouter()
+	path := "/v1/locks/unit-test"
+
+	steps := []struct {
+		method, body string
+		want         int
+	}{
+		{http.MethodGet, "", http.StatusNotFound},
+		{http.MethodPut, `{"revision":"1"}`, http.StatusConflict},
+		{http.MethodGet, "", http.StatusNotFound},
+		{http.MethodPut, `{"revision":"1"}`, http.StatusCreated},
+		{http.MethodPut, `{"revision":"1"}`, http.StatusOK},
+		{http.MethodPut, `{"revision":"2"}`, http.StatusConflict},
+		{http.MethodPut, `{"revision":"2"}`, http.StatusOK},
+		{http.MethodGet, "", http.StatusOK},
+		{http.MethodDelete, "", http.StatusOK},
+		{http.MethodGet, "", http.StatusNotFound},
+	}
+	for i, s := range steps {
+		rec := doRequest(t, router, s.method, path, s.body)
+		if rec.Code != s.want {
+			t.Fatalf("step %d %s %s: got status %d, want %d (body %s)", i, s.method, s.body, rec.Code, s.want, rec.Body.String())
+		}
+	}
+
+	rec := doRequest(t, router, http.MethodGet, "/v1/locks/other", "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("other lock: got status %d, want %d", rec.Code, http.StatusNotFound)
+	}
+}
