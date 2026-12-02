@@ -40,8 +40,11 @@ GOLANGCILINT_VERSION = 2.15.0
 # ====================================================================================
 # Setup Kubernetes tools
 USE_HELM3 = true
-CROSSPLANE_VERSION = 2.3.3
-CROSSPLANE_CLI_VERSION = v2.3.3
+# Assigned with ?= so the environment can override them. ci.yml passes these
+# per matrix leg via `env:`, and a plain `=` here would take precedence over
+# the environment, making every leg run this default version.
+CROSSPLANE_VERSION ?= 2.3.3
+CROSSPLANE_CLI_VERSION ?= v2.3.3
 
 -include build/makelib/k8s_tools.mk
 

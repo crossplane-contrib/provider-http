@@ -12,7 +12,7 @@ metadata:
     uptest.upbound.io/conditions: "ErrorObserved"
 spec:
   forProvider:
-    url: http://test-server.default.svc.cluster.local/v1/error
+    url: http://test-server.default.svc.cluster.local/v1/error/namespaced
     method: POST
     headers:
       Content-Type:

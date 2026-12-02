@@ -7,14 +7,34 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/gorilla/mux"
 )
 
 const SecretKey = "my-secret-value"
 
-// In-memory data store
-var dataStore = make(map[string]map[string]interface{})
+// In-memory data store. Handlers run concurrently, so every access must hold
+// dataStoreMu.
+var (
+	dataStore   = make(map[string]map[string]interface{})
+	dataStoreMu sync.RWMutex
+
+	// nextUserID allocates monotonic user ids. Deriving an id from
+	// len(dataStore) reuses ids after a delete, which lets concurrently tested
+	// resources observe each other's users.
+	nextUserID atomic.Int64
+)
+
+// snapshotUser copies a user so it can be serialized after the lock is released.
+func snapshotUser(user User) User {
+	copied := make(User, len(user))
+	for key, value := range user {
+		copied[key] = value
+	}
+	return copied
+}
 
 // User represents a user object
 type User map[string]interface{}
@@ -98,7 +118,13 @@ func getUser(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	userID := vars["user_id"]
 
+	dataStoreMu.RLock()
 	user, exists := dataStore[userID]
+	if exists {
+		user = snapshotUser(user)
+	}
+	dataStoreMu.RUnlock()
+
 	if !exists {
 		writeErrorResponse(w, "User not found", http.StatusNotFound)
 		return
@@ -116,11 +142,15 @@ func createUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	userID := strconv.Itoa(len(dataStore))
+	userID := strconv.FormatInt(nextUserID.Add(1), 10)
 	user["id"] = userID
-	dataStore[userID] = user
 
-	writeJSONResponse(w, user, http.StatusCreated)
+	dataStoreMu.Lock()
+	dataStore[userID] = user
+	created := snapshotUser(user)
+	dataStoreMu.Unlock()
+
+	writeJSONResponse(w, created, http.StatusCreated)
 }
 
 // PUT /v1/users/{user_id}
@@ -128,24 +158,30 @@ func updateUser(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	userID := vars["user_id"]
 
-	existingUser, exists := dataStore[userID]
-	if !exists {
-		writeErrorResponse(w, "User not found", http.StatusNotFound)
-		return
-	}
-
 	var userUpdates User
 	if err := json.NewDecoder(r.Body).Decode(&userUpdates); err != nil {
 		writeErrorResponse(w, fmt.Sprintf("Invalid JSON: %v", err), http.StatusBadRequest)
 		return
 	}
 
-	// Update the existing user with new fields
-	for key, value := range userUpdates {
-		existingUser[key] = value
+	dataStoreMu.Lock()
+	existingUser, exists := dataStore[userID]
+	var updated User
+	if exists {
+		// Update the existing user with new fields
+		for key, value := range userUpdates {
+			existingUser[key] = value
+		}
+		updated = snapshotUser(existingUser)
+	}
+	dataStoreMu.Unlock()
+
+	if !exists {
+		writeErrorResponse(w, "User not found", http.StatusNotFound)
+		return
 	}
 
-	writeJSONResponse(w, existingUser, http.StatusOK)
+	writeJSONResponse(w, updated, http.StatusOK)
 }
 
 // DELETE /v1/users/{user_id}
@@ -153,12 +189,16 @@ func deleteUser(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	userID := vars["user_id"]
 
-	if _, exists := dataStore[userID]; !exists {
+	dataStoreMu.Lock()
+	_, exists := dataStore[userID]
+	delete(dataStore, userID)
+	dataStoreMu.Unlock()
+
+	if !exists {
 		writeErrorResponse(w, "user_id not found", http.StatusNotFound)
 		return
 	}
 
-	delete(dataStore, userID)
 	writeJSONResponse(w, Response{Message: "User deleted"}, http.StatusOK)
 }
 
@@ -199,7 +239,8 @@ func checkResource(w http.ResponseWriter, r *http.Request) {
 	}, http.StatusNotFound)
 }
 
-func main() {
+// newRouter builds the router with all routes and middleware registered.
+func newRouter() *mux.Router {
 	r := mux.NewRouter()
 
 	// Apply logging middleware to all routes
@@ -219,12 +260,21 @@ func main() {
 	// Notify route with authorization
 	r.HandleFunc("/v1/notify", requireAuthorization(notify)).Methods("POST")
 
-	// Error route (returns 500) - with authorization
+	// Error route (returns 500) - with authorization.
+	// The {error_id} variant lets each tested resource own a distinct path:
+	// verify-error-status.sh counts provider requests by path in the shared
+	// test-server log, so two resources posting to the same path would each
+	// see the other's retries.
 	r.HandleFunc("/v1/error", requireAuthorization(errorEndpoint)).Methods("POST")
+	r.HandleFunc("/v1/error/{error_id}", requireAuthorization(errorEndpoint)).Methods("POST")
 
 	// Resource check route (returns 404) - with authorization
 	r.HandleFunc("/v1/resource/{resource_id}", requireAuthorization(checkResource)).Methods("GET")
 
+	return r
+}
+
+func main() {
 	fmt.Println("Server starting on :5000...")
-	log.Fatal(http.ListenAndServe(":5000", r))
+	log.Fatal(http.ListenAndServe(":5000", newRouter()))
 }

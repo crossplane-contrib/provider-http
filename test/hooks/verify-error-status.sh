@@ -11,6 +11,10 @@ TIMEOUT=${VERIFY_ERROR_TIMEOUT:-120}
 # Resource kind (namespaced by default). Override with RESOURCE_KIND env var for cluster tests.
 # Default to the .m API group (matches packaged CRD name)
 RESOURCE_KIND=${RESOURCE_KIND:-disposablerequests.http.m.crossplane.io}
+# Namespace of the test-server deployment whose logs are inspected. This is
+# independent of the tested resource's namespace: the resource may be
+# cluster-scoped while the test server always runs in a namespace.
+LOG_NAMESPACE=${LOG_NAMESPACE:-default}
 
 # Support cluster-scoped resources by conditionally including the namespace flag
 if [[ -n "${NAMESPACE:-}" ]]; then
@@ -145,7 +149,7 @@ fi
 # === CHECK 2: Verify status.failed counter ===
 echo ""
 echo "CHECK 2: Verifying status.failed counter..."
-RETRIES_LIMIT=$(kubectl get "$RESOURCE_KIND" "$NAME" -n "$NAMESPACE" -o jsonpath='{.spec.forProvider.rollbackRetriesLimit}' 2>/dev/null || echo "1")
+RETRIES_LIMIT=$(kubectl get "$RESOURCE_KIND" "$NAME" $NS_ARG -o jsonpath='{.spec.forProvider.rollbackRetriesLimit}' 2>/dev/null || echo "1")
 FAILED_COUNT=$(get_failed_count)
 
 echo "rollbackRetriesLimit: $RETRIES_LIMIT"
@@ -170,7 +174,7 @@ ERROR_OBSERVED=$(get_condition "ErrorObserved")
 if [[ -z "$ERROR_OBSERVED" ]]; then
   echo "FAIL: ErrorObserved condition not found"
   echo "Available conditions:"
-  kubectl get "$RESOURCE_KIND" "$NAME" -n "$NAMESPACE" -o jsonpath='{.status.conditions[*].type}' 2>/dev/null || true
+  kubectl get "$RESOURCE_KIND" "$NAME" $NS_ARG -o jsonpath='{.status.conditions[*].type}' 2>/dev/null || true
   exit 4
 fi
 
@@ -234,19 +238,19 @@ EXPECTED_CALLS=$RETRIES_LIMIT
 echo "Expected API calls from provider: $EXPECTED_CALLS (rollbackRetriesLimit)"
 
 # Extract the endpoint path from the resource URL
-FULL_URL=$(kubectl get "$RESOURCE_KIND" "$NAME" -n "$NAMESPACE" -o jsonpath='{.spec.forProvider.url}' 2>/dev/null || echo "")
+FULL_URL=$(kubectl get "$RESOURCE_KIND" "$NAME" $NS_ARG -o jsonpath='{.spec.forProvider.url}' 2>/dev/null || echo "")
 ENDPOINT_PATH=$(echo "$FULL_URL" | sed 's|http[s]*://[^/]*/|/|')
 echo "Testing endpoint: $ENDPOINT_PATH"
 
 # Get test-server pod logs and count POST requests to our endpoint
-TEST_SERVER_POD=$(kubectl get pods -n "$NAMESPACE" -l app=test-server -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+TEST_SERVER_POD=$(kubectl get pods -n "$LOG_NAMESPACE" -l app=test-server -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
 
 if [[ -n "$TEST_SERVER_POD" ]]; then
   # Wait a bit to ensure all logs are flushed
   sleep 5
 
   # Collect recent test-server logs and only consider lines after RUN_START
-  LOGS=$(kubectl logs -n "$NAMESPACE" "$TEST_SERVER_POD" 2>/dev/null || echo "")
+  LOGS=$(kubectl logs -n "$LOG_NAMESPACE" "$TEST_SERVER_POD" 2>/dev/null || echo "")
 
   TOTAL_API_CALLS=0
   CALL_LINES=()
@@ -269,7 +273,7 @@ if [[ -n "$TEST_SERVER_POD" ]]; then
     echo "FAIL: API called $TOTAL_API_CALLS times (expected $EXPECTED_CALLS)"
     echo "Retry logic is NOT stopping - extra retries detected!"
     echo "Recent test-server logs (tail 50):"
-    kubectl logs -n "$NAMESPACE" "$TEST_SERVER_POD" --tail=50 2>/dev/null || true
+    kubectl logs -n "$LOG_NAMESPACE" "$TEST_SERVER_POD" --tail=50 2>/dev/null || true
     exit 7
   fi
 
@@ -286,9 +290,9 @@ if [[ -n "$TEST_SERVER_POD" ]]; then
     echo "  • Resource .status.failed = $FAILED_COUNT"
     echo "  • Expected based on rollbackRetriesLimit = $EXPECTED_CALLS"
     echo "Dumping recent test-server logs (tail 100) for diagnosis:"
-    kubectl logs -n "$NAMESPACE" "$TEST_SERVER_POD" --tail=100 2>/dev/null || true
+    kubectl logs -n "$LOG_NAMESPACE" "$TEST_SERVER_POD" --tail=100 2>/dev/null || true
     echo "Dumping resource for inspection:"
-    kubectl -n "$NAMESPACE" get "$RESOURCE_KIND" "$NAME" -o yaml || true
+    kubectl get "$RESOURCE_KIND" "$NAME" $NS_ARG -o yaml || true
     exit 12
   fi
 
@@ -308,7 +312,7 @@ echo ""
 echo "CHECK 7.5: Verifying retries respect nextReconcile timing..."
 
 # Get nextReconcile value from spec
-NEXT_RECONCILE=$(kubectl get "$RESOURCE_KIND" "$NAME" -n "$NAMESPACE" -o jsonpath='{.spec.forProvider.nextReconcile}' 2>/dev/null || echo "")
+NEXT_RECONCILE=$(kubectl get "$RESOURCE_KIND" "$NAME" $NS_ARG -o jsonpath='{.spec.forProvider.nextReconcile}' 2>/dev/null || echo "")
 
 if [[ -n "$NEXT_RECONCILE" && -n "$TEST_SERVER_POD" && "$ACTUAL_CALLS" -gt 1 ]]; then
   # Parse nextReconcile to seconds (e.g., "10s" -> 10)
@@ -319,7 +323,7 @@ if [[ -n "$NEXT_RECONCILE" && -n "$TEST_SERVER_POD" && "$ACTUAL_CALLS" -gt 1 ]];
     # Extract timestamps of POST requests to our endpoint from Go client
     # Log format: 2025/12/21 00:44:48 [POST] $ENDPOINT_PATH ... Go-http-client/...
     # Only get the most recent N calls (where N = EXPECTED_CALLS)
-    TIMESTAMPS=$(kubectl logs -n "$NAMESPACE" "$TEST_SERVER_POD" 2>/dev/null | \
+    TIMESTAMPS=$(kubectl logs -n "$LOG_NAMESPACE" "$TEST_SERVER_POD" 2>/dev/null | \
       grep "\[POST\] $ENDPOINT_PATH" | \
       grep "Go-http-client" | \
       tail -n "$EXPECTED_CALLS" | \
@@ -374,7 +378,7 @@ if [[ -n "$NEXT_RECONCILE" && -n "$TEST_SERVER_POD" && "$ACTUAL_CALLS" -gt 1 ]];
         sleep $((NEXT_RECONCILE_SECONDS + 5))
 
         # Re-count calls since filter start
-        LOGS_AFTER=$(kubectl logs -n "$NAMESPACE" "$TEST_SERVER_POD" 2>/dev/null || echo "")
+        LOGS_AFTER=$(kubectl logs -n "$LOG_NAMESPACE" "$TEST_SERVER_POD" 2>/dev/null || echo "")
         NEW_TOTAL_API_CALLS=0
         while IFS= read -r line; do
           ts=$(echo "$line" | awk '{print $1" "$2}')
@@ -392,7 +396,7 @@ if [[ -n "$NEXT_RECONCILE" && -n "$TEST_SERVER_POD" && "$ACTUAL_CALLS" -gt 1 ]];
         elif [[ "$NEW_TOTAL_API_CALLS" -lt "$EXPECTED_CALLS" ]]; then
           echo "FAIL: Fewer API calls than expected after waiting (calls: $NEW_TOTAL_API_CALLS, expected: $EXPECTED_CALLS)"
           echo "Dumping recent test-server logs (tail 200) for diagnosis:"
-          kubectl logs -n "$NAMESPACE" "$TEST_SERVER_POD" --tail=200 2>/dev/null || true
+          kubectl logs -n "$LOG_NAMESPACE" "$TEST_SERVER_POD" --tail=200 2>/dev/null || true
           kubectl $NS_ARG get "$RESOURCE_KIND" "$NAME" -o yaml || true
           exit 13
         else

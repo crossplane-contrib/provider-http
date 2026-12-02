@@ -1,0 +1,63 @@
+apiVersion: http.m.crossplane.io/v1alpha2
+kind: Request
+metadata:
+  name: manage-user-update-namespaced
+  namespace: default
+  annotations:
+    uptest.upbound.io/post-assert-hook: ./test/hooks/verify-update-drift.sh
+    # Ready is set as soon as the resource exists (Available() is set on every
+    # successful Observe), so it alone does not mean the request converged.
+    # Assert Synced too, which is what "up to date" actually means here.
+    uptest.upbound.io/conditions: "Ready,Synced"
+spec:
+  forProvider:
+    insecureSkipTLSVerify: true
+    waitTimeout: 5m
+    headers:
+      Content-Type:
+        - application/json
+      Authorization:
+        - "Bearer {{ auth:default:token }}"
+    payload:
+      baseUrl: http://test-server.default.svc.cluster.local/v1/users
+      # Plain JSON with no secret templating: the hook derives its patch from
+      # this body with jq, so it has to stay parseable.
+      body: |
+        {
+          "username": "mock_user_update_namespaced",
+          "email": "mock_user_update_namespaced@example.com",
+          "age": 30
+        }
+    mappings:
+      - action: CREATE
+        body: |
+          {
+            username: .payload.body.username,
+            email: .payload.body.email,
+            age: .payload.body.age
+          }
+        url: .payload.baseUrl
+
+      - action: OBSERVE
+        url: .payload.baseUrl + "/" + (.response.body.id | tostring)
+
+      # Method-only mapping: PUT resolves to the UPDATE action via the fallback
+      # in requestmapping.GetMapping. The cluster-scoped twin covers the
+      # explicit "action: UPDATE" form.
+      - method: "PUT"
+        body: |
+          {
+            email: .payload.body.email,
+            age: .payload.body.age
+          }
+        url: .payload.baseUrl + "/" + (.response.body.id | tostring)
+
+      - action: REMOVE
+        url: .payload.baseUrl + "/" + (.response.body.id | tostring)
+
+    expectedResponseCheck:
+      type: DEFAULT
+
+  providerConfigRef:
+    name: http-conf-namespaced
+    kind: ProviderConfig
