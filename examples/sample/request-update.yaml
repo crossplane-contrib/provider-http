@@ -1,0 +1,70 @@
+apiVersion: http.crossplane.io/v1alpha2
+kind: Request
+metadata:
+  name: manage-user-update-sample
+  annotations:
+    # Drives a spec change and asserts the provider sends exactly one PUT and
+    # then converges. Uptest's own update step cannot be used: it asserts on
+    # status.atProvider, which this provider does not expose.
+    uptest.upbound.io/post-assert-hook: ./test/hooks/verify-update-drift.sh
+    # Bare seconds. Raised to cover the hook's settle window, which must outlast
+    # one provider --poll interval (1m by default). Max-wins across examples.
+    uptest.upbound.io/timeout: "1500"
+    # Ready is set as soon as the resource exists (Available() is set on every
+    # successful Observe), so it alone does not mean the request converged.
+    # Assert Synced too, which is what "up to date" actually means here.
+    uptest.upbound.io/conditions: "Ready,Synced"
+spec:
+  forProvider:
+    insecureSkipTLSVerify: true
+    waitTimeout: 5m
+    headers:
+      Content-Type:
+        - application/json
+      Authorization:
+        - "Bearer {{ auth:default:token }}"
+    payload:
+      baseUrl: http://test-server.default.svc.cluster.local/v1/users
+      # Plain JSON with no secret templating: the hook derives its patch from
+      # this body with jq, so it has to stay parseable.
+      body: |
+        {
+          "username": "mock_user_update_sample",
+          "email": "mock_user_update_sample@example.com",
+          "age": 30
+        }
+    mappings:
+      - action: CREATE
+        body: |
+          {
+            username: .payload.body.username,
+            email: .payload.body.email,
+            age: .payload.body.age
+          }
+        url: .payload.baseUrl
+
+      - action: OBSERVE
+        url: .payload.baseUrl + "/" + (.response.body.id | tostring)
+
+      # Explicit UPDATE action; the method defaults to PUT. The namespaced twin
+      # covers the other form (method: PUT with no action).
+      - action: UPDATE
+        body: |
+          {
+            email: .payload.body.email,
+            age: .payload.body.age
+          }
+        url: .payload.baseUrl + "/" + (.response.body.id | tostring)
+
+      - action: REMOVE
+        url: .payload.baseUrl + "/" + (.response.body.id | tostring)
+
+    # DEFAULT means "the OBSERVE response contains the UPDATE body", so changing
+    # age in the payload makes the check fail until the PUT lands and then pass.
+    # A CUSTOM check with a hardcoded age (as in request.yaml) could never
+    # converge here.
+    expectedResponseCheck:
+      type: DEFAULT
+
+  providerConfigRef:
+    name: http-conf

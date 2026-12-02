@@ -1,0 +1,67 @@
+apiVersion: http.crossplane.io/v1alpha2
+kind: Request
+metadata:
+  name: manage-user-update-custom
+  annotations:
+    # Same drift scenario as request-update.yaml, but driven through the CUSTOM
+    # expectedResponseCheck path (observe/jq_check.go), which is a different
+    # implementation from DEFAULT and the one the docs recommend.
+    uptest.upbound.io/post-assert-hook: ./test/hooks/verify-update-drift-custom.sh
+    uptest.upbound.io/conditions: "Ready,Synced"
+spec:
+  forProvider:
+    insecureSkipTLSVerify: true
+    waitTimeout: 5m
+    headers:
+      Content-Type:
+        - application/json
+      Authorization:
+        - "Bearer {{ auth:default:token }}"
+    payload:
+      baseUrl: http://test-server.default.svc.cluster.local/v1/users
+      body: |
+        {
+          "username": "mock_user_update_custom",
+          "email": "mock_user_update_custom@example.com",
+          "age": 30
+        }
+    mappings:
+      - action: CREATE
+        body: |
+          {
+            username: .payload.body.username,
+            email: .payload.body.email,
+            age: .payload.body.age
+          }
+        url: .payload.baseUrl
+
+      - action: OBSERVE
+        url: .payload.baseUrl + "/" + (.response.body.id | tostring)
+
+      - action: UPDATE
+        body: |
+          {
+            email: .payload.body.email,
+            age: .payload.body.age
+          }
+        url: .payload.baseUrl + "/" + (.response.body.id | tostring)
+
+      - action: REMOVE
+        url: .payload.baseUrl + "/" + (.response.body.id | tostring)
+
+    # The logic compares the live response against the spec, NOT against a
+    # hardcoded value. A literal (as in request.yaml, which pins age == 30) can
+    # never be satisfied once the spec changes, so the provider would re-send
+    # UPDATE on every reconcile forever - which is exactly what CHECK 3 of the
+    # hook detects.
+    expectedResponseCheck:
+      type: CUSTOM
+      logic: |
+        if .response.body.age == .payload.body.age
+          and .response.body.email == .payload.body.email
+          then true
+          else false
+          end
+
+  providerConfigRef:
+    name: http-conf
