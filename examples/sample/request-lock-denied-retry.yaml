@@ -3,10 +3,12 @@ kind: Request
 metadata:
   name: lock-denied-retry-sample
   annotations:
-    # Issue #197: an HTTP error on CREATE/UPDATE must be retried with the
-    # reconciler's error backoff. The test server refuses the first PUT of each
-    # body "revision" with 409 lock-denied; the hook times the retry for the
-    # CREATE and for an UPDATE it drives by bumping the revision.
+    # Issue #197: an HTTP error on CREATE/UPDATE/REMOVE must be reported as an
+    # error. The test server refuses the first PUT of each body "revision", and
+    # the first DELETE, with 409 lock-denied. The hook times the retry for the
+    # CREATE and for an UPDATE it drives by bumping the revision, then deletes
+    # a copy of this resource on its own lock and asserts the refused DELETE
+    # surfaced as a warning. This resource is left for uptest's own steps.
     uptest.upbound.io/post-assert-hook: ./test/hooks/verify-lock-denied-retry.sh
     # Bare seconds. Covers the hook's UPDATE wait, which outlasts one --poll
     # interval. Max-wins across examples.

@@ -28,10 +28,12 @@ var (
 
 	// Locks model a device that refuses a configuration change once with
 	// 409 lock-denied (e.g. Cisco IOS XE) and accepts it when it is sent again.
-	// Each distinct "revision" of a lock is refused exactly once.
-	locks          = make(map[string]map[string]interface{})
-	refusedLockRev = make(map[string]bool)
-	locksMu        sync.Mutex
+	// Each distinct "revision" of a lock is refused exactly once, and so is
+	// the first DELETE of each lock.
+	locks             = make(map[string]map[string]interface{})
+	refusedLockRev    = make(map[string]bool)
+	refusedLockDelete = make(map[string]bool)
+	locksMu           sync.Mutex
 )
 
 // snapshotUser copies a user so it can be serialized after the lock is released.
@@ -285,11 +287,18 @@ func getLock(w http.ResponseWriter, r *http.Request) {
 	writeJSONResponse(w, body, http.StatusOK)
 }
 
-// DELETE /v1/locks/{lock_id}
+// DELETE /v1/locks/{lock_id} - Refuses the first DELETE of each lock with 409
+// lock-denied, then deletes it.
 func deleteLock(w http.ResponseWriter, r *http.Request) {
 	lockID := mux.Vars(r)["lock_id"]
 
 	locksMu.Lock()
+	if !refusedLockDelete[lockID] {
+		refusedLockDelete[lockID] = true
+		locksMu.Unlock()
+		writeErrorResponse(w, "lock-denied", http.StatusConflict)
+		return
+	}
 	_, exists := locks[lockID]
 	delete(locks, lockID)
 	locksMu.Unlock()
@@ -341,7 +350,8 @@ func newRouter() *mux.Router {
 	r.HandleFunc("/v1/error", requireAuthorization(errorEndpoint)).Methods("POST")
 	r.HandleFunc("/v1/error/{error_id}", requireAuthorization(errorEndpoint)).Methods("POST")
 
-	// Lock routes: each body "revision" is refused once with 409 lock-denied.
+	// Lock routes: each body "revision", and each lock's first DELETE, is
+	// refused once with 409 lock-denied.
 	r.HandleFunc("/v1/locks/{lock_id}", requireAuthorization(putLock)).Methods("PUT")
 	r.HandleFunc("/v1/locks/{lock_id}", requireAuthorization(getLock)).Methods("GET")
 	r.HandleFunc("/v1/locks/{lock_id}", requireAuthorization(deleteLock)).Methods("DELETE")

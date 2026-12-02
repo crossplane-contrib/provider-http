@@ -364,8 +364,9 @@ func TestDeployAction(t *testing.T) {
 }
 
 // TestDeployActionHTTPErrorStatus covers issue #197: an HTTP error response on
-// CREATE or UPDATE must be returned as an error so the managed reconciler retries
-// with its backoff, rather than taking the action as done.
+// CREATE, UPDATE or REMOVE must be returned as an error so the managed
+// reconciler retries with its backoff and reports it, rather than taking the
+// action as done. A 404 on REMOVE means the resource is already gone.
 func TestDeployActionHTTPErrorStatus(t *testing.T) {
 	newCR := func(allowed []int) *v1alpha2.Request {
 		return &v1alpha2.Request{
@@ -406,8 +407,21 @@ func TestDeployActionHTTPErrorStatus(t *testing.T) {
 		"CreateAllowedStatusCodeIsNotAnError": {
 			action: "CREATE", statusCode: 409, allowed: []int{409},
 		},
-		"RemoveErrorIsUnchanged": {
-			action: "REMOVE", statusCode: 500, wantFailed: 1,
+		"RemoveConflictIsAnError": {
+			action: "REMOVE", statusCode: 409,
+			wantErr: errors.Errorf(errHTTPErrorStatus, "REMOVE", 409), wantFailed: 1,
+		},
+		"RemoveServerErrorIsAnError": {
+			action: "REMOVE", statusCode: 500,
+			wantErr: errors.Errorf(errHTTPErrorStatus, "REMOVE", 500), wantFailed: 1,
+		},
+		"RemoveNotFoundIsNotAnError": {
+			// Already gone: the deletion achieved what it was for.
+			action: "REMOVE", statusCode: 404, wantFailed: 1,
+		},
+		"CreateNotFoundIsAnError": {
+			action: "CREATE", statusCode: 404,
+			wantErr: errors.Errorf(errHTTPErrorStatus, "CREATE", 404), wantFailed: 1,
 		},
 		"CreateSuccessIsNotAnError": {
 			action: "CREATE", statusCode: 201,

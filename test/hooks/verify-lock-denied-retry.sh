@@ -2,18 +2,21 @@
 set -euo pipefail
 
 # verify-lock-denied-retry.sh
-# Uptest post-assert hook: an HTTP error on CREATE or UPDATE must be retried
-# with the reconciler's error backoff, not taken as success (issue #197).
+# Uptest post-assert hook: an HTTP error on CREATE, UPDATE or REMOVE must be
+# reported as an error, not taken as success (issue #197).
 #
-# The example PUTs to /v1/locks/<id> on the test server, which refuses the
-# first PUT of each body "revision" with 409 lock-denied and accepts the repeat.
-# Taken as success, a refused CREATE is only resent after the 30s creation grace
-# period, and a refused UPDATE only after the next poll (1m). Retried as an
-# error, the repeat follows within a few seconds.
+# The example targets /v1/locks/<id> on the test server, which refuses the
+# first PUT of each body "revision", and the first DELETE, with 409 lock-denied
+# and accepts the repeat. Taken as success, a refused CREATE is only resent
+# after the creation grace period, and a refused UPDATE only after the next poll
+# (1m). Retried as an error, the repeat follows within a few seconds.
 #
 # The hook asserts, from the test-server log, that the PUT after each refusal
 # was sent within MAX_RETRY_GAP seconds: first for the CREATE that already
-# happened, then for an UPDATE it drives by bumping the revision.
+# happened, then for an UPDATE it drives by bumping the revision. It then
+# creates a copy of the example on its own lock, deletes it, and asserts the
+# refused DELETE was reported as a CannotDeleteExternalResource warning, and
+# that the retry deleted it. The example itself is left for uptest.
 
 RESOURCE_NAME=${RESOURCE_NAME:-${TEST_NAME:-}}
 RESOURCE_NAMESPACE=${RESOURCE_NAMESPACE:-}
@@ -23,6 +26,8 @@ MAX_RETRY_GAP=${MAX_RETRY_GAP:-10}
 # Must outlast one --poll interval (1m) so an unfixed provider's late retry is
 # measured as a gap rather than reported as a timeout.
 UPDATE_TIMEOUT=${UPDATE_TIMEOUT:-180}
+DELETE_TIMEOUT=${DELETE_TIMEOUT:-120}
+EVENT_TIMEOUT=${EVENT_TIMEOUT:-30}
 LOG_NAMESPACE=${LOG_NAMESPACE:-default}
 LOG_SELECTOR=${LOG_SELECTOR:-app=test-server}
 
@@ -155,4 +160,72 @@ while :; do
 done
 
 assert_retry_gap UPDATE "$PUTS_BEFORE_UPDATE"
+
+# --- REMOVE: the server refuses the first DELETE of each lock. ---
+# A reported deletion and a failed one are both requeued with backoff, so the
+# difference is not timing but what the resource says: a refused DELETE must
+# surface as a CannotDeleteExternalResource warning naming the HTTP status.
+#
+# The REMOVE stage deletes a copy of the example, made here with its own name
+# and lock, never the example itself. uptest's import step runs after this hook
+# and pauses every example; pausing a deleted one retries forever on Linux,
+# where its retry loop's bash-only ((attempt++)) fails under dash. And the
+# assertion cannot move to a pre-delete hook: uptest ignores its exit status.
+REMOVE_NAME="${RESOURCE_NAME}-remove"
+REMOVE_LOCK_PATH="${LOCK_PATH}-remove"
+kubectl get "$RESOURCE_KIND" "$RESOURCE_NAME" $RR_NS_ARG -o json \
+  | jq --arg name "$REMOVE_NAME" --arg from "$LOCK_PATH" --arg to "$REMOVE_LOCK_PATH" '
+      {apiVersion, kind,
+       metadata: ({name: $name} + (if .metadata.namespace then {namespace: .metadata.namespace} else {} end)),
+       spec: (.spec | .forProvider.payload.baseUrl |= (split($from) | join($to)))}' \
+  > "${TMPDIR:-/tmp}/${REMOVE_NAME}.json"
+if ! jq -e --arg to "$REMOVE_LOCK_PATH" '.spec.forProvider.payload.baseUrl | endswith($to)' \
+    "${TMPDIR:-/tmp}/${REMOVE_NAME}.json" >/dev/null; then
+  echo "FAIL [REMOVE]: could not point the copy at ${REMOVE_LOCK_PATH}"
+  exit 17
+fi
+echo "Creating $RESOURCE_KIND/$REMOVE_NAME against ${REMOVE_LOCK_PATH}"
+kubectl apply -f "${TMPDIR:-/tmp}/${REMOVE_NAME}.json" >/dev/null
+if ! kubectl wait --for=condition=Synced=True "$RESOURCE_KIND/$REMOVE_NAME" $RR_NS_ARG --timeout="${DELETE_TIMEOUT}s" >/dev/null 2>&1 \
+  || ! kubectl wait --for=condition=Ready=True "$RESOURCE_KIND/$REMOVE_NAME" $RR_NS_ARG --timeout="${DELETE_TIMEOUT}s" >/dev/null 2>&1; then
+  echo "FAIL [REMOVE]: copy $REMOVE_NAME did not become Ready and Synced within ${DELETE_TIMEOUT}s"
+  kubectl describe "$RESOURCE_KIND" "$REMOVE_NAME" $RR_NS_ARG 2>/dev/null || true
+  exit 18
+fi
+
+RESOURCE_UID=$(kubectl get "$RESOURCE_KIND" "$REMOVE_NAME" $RR_NS_ARG -o jsonpath='{.metadata.uid}')
+echo "Deleting $RESOURCE_KIND/$REMOVE_NAME (uid $RESOURCE_UID)"
+kubectl delete "$RESOURCE_KIND" "$REMOVE_NAME" $RR_NS_ARG --wait=false >/dev/null
+if ! kubectl wait --for=delete "$RESOURCE_KIND/$REMOVE_NAME" $RR_NS_ARG --timeout="${DELETE_TIMEOUT}s" >/dev/null 2>&1; then
+  echo "FAIL [REMOVE]: $REMOVE_NAME was not deleted within ${DELETE_TIMEOUT}s"
+  kubectl describe "$RESOURCE_KIND" "$REMOVE_NAME" $RR_NS_ARG 2>/dev/null || true
+  exit 14
+fi
+echo "PASS [REMOVE]: resource deleted"
+
+DELETES=$(kubectl logs -n "$LOG_NAMESPACE" "$TEST_SERVER_POD" 2>/dev/null \
+  | grep -F "[DELETE] ${REMOVE_LOCK_PATH} " | grep -c "Go-http-client" || true)
+if [[ "$DELETES" -lt 2 ]]; then
+  echo "FAIL [REMOVE]: expected the refused DELETE and its retry to ${REMOVE_LOCK_PATH}, found ${DELETES} DELETE(s)"
+  print_diagnostics
+  exit 15
+fi
+echo "PASS [REMOVE]: ${DELETES} DELETEs sent (refusal, then retry)"
+
+# Events outlive the object; select them by uid so no other object's count.
+events_for_uid() {
+  kubectl get events -A --field-selector "involvedObject.uid=${RESOURCE_UID}" -o json 2>/dev/null \
+    | jq -r '.items[] | "\(.type) \(.reason): \(.message)"'
+}
+deadline=$(( $(date -u +%s) + EVENT_TIMEOUT ))
+until events_for_uid | grep -q "^Warning CannotDeleteExternalResource: .*HTTP status 409"; do
+  if [[ "$(date -u +%s)" -ge "$deadline" ]]; then
+    echo "FAIL [REMOVE]: no CannotDeleteExternalResource warning naming HTTP status 409: the refused DELETE was reported as a successful deletion"
+    echo "Events recorded for uid ${RESOURCE_UID}:"
+    events_for_uid | cut -c1-200 || true
+    exit 16
+  fi
+  sleep 2
+done
+echo "PASS [REMOVE]: refused DELETE reported as: $(events_for_uid | grep -m1 '^Warning CannotDeleteExternalResource' | cut -c1-200)"
 echo "verify-lock-denied-retry: success"

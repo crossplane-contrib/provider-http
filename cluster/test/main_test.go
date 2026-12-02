@@ -153,8 +153,9 @@ func TestErrorEndpointPaths(t *testing.T) {
 }
 
 // TestLockRefusesEachRevisionOnce asserts the lock endpoint refuses the first
-// PUT of every revision with 409 and accepts the repeat, which is what
-// verify-lock-denied-retry.sh relies on for both CREATE and UPDATE.
+// PUT of every revision, and the first DELETE, with 409 and accepts the repeat,
+// which is what verify-lock-denied-retry.sh relies on for CREATE, UPDATE and
+// REMOVE.
 func TestLockRefusesEachRevisionOnce(t *testing.T) {
 	router := newRouter()
 	path := "/v1/locks/unit-test"
@@ -171,8 +172,11 @@ func TestLockRefusesEachRevisionOnce(t *testing.T) {
 		{http.MethodPut, `{"revision":"2"}`, http.StatusConflict},
 		{http.MethodPut, `{"revision":"2"}`, http.StatusOK},
 		{http.MethodGet, "", http.StatusOK},
+		{http.MethodDelete, "", http.StatusConflict},
+		{http.MethodGet, "", http.StatusOK},
 		{http.MethodDelete, "", http.StatusOK},
 		{http.MethodGet, "", http.StatusNotFound},
+		{http.MethodDelete, "", http.StatusNotFound},
 	}
 	for i, s := range steps {
 		rec := doRequest(t, router, s.method, path, s.body)
