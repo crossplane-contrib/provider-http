@@ -9,6 +9,7 @@ NAME=${TEST_NAME:-sample-nextreconcile}
 NEXT_RECONCILE_SECONDS=${NEXT_RECONCILE_SECONDS:-60}
 PRE_WINDOW_SECONDS=${PRE_WINDOW_SECONDS:-30}
 SLEEP_BUFFER=${SLEEP_BUFFER:-10}
+RECONCILE_MARGIN=${RECONCILE_MARGIN:-5}
 # Resource kind (namespaced by default). Override with RESOURCE_KIND for cluster tests.
 # Default to the .m API group (matches packaged CRD name)
 RESOURCE_KIND=${RESOURCE_KIND:-disposablerequests.http.m.crossplane.io}
@@ -48,32 +49,48 @@ to_epoch() {
 }
 
 T1=$(to_epoch "$LR")
-NOW=$(date -u +%s)
-TIME_SINCE_LAST_RECONCILE=$((NOW - T1))
-
 echo "Recorded last reconcile time: $T1 (epoch)"
-echo "Current time: $NOW (epoch)"
-echo "Time since last reconcile: ${TIME_SINCE_LAST_RECONCILE}s"
 
-# If we're too close to the next reconcile window, wait for it to happen first
-# then use that as our baseline
-if [[ "$TIME_SINCE_LAST_RECONCILE" -gt "$PRE_WINDOW_SECONDS" ]]; then
-  echo "WARNING: Test started late (${TIME_SINCE_LAST_RECONCILE}s after last reconcile)"
-  echo "Waiting for next reconcile to establish a fresh baseline..."
-  
-  # Wait for the next reconcile to happen
-  WAIT_FOR_NEXT=$((NEXT_RECONCILE_SECONDS - TIME_SINCE_LAST_RECONCILE + 15))
-  if [[ "$WAIT_FOR_NEXT" -gt 0 ]]; then
-    sleep $WAIT_FOR_NEXT
-  else
-    sleep 15
+# The quiet window below must end RECONCILE_MARGIN seconds before the next
+# scheduled reconcile at T1 + NEXT_RECONCILE_SECONDS. Otherwise that on-time
+# reconcile lands inside the window and is reported as premature: a hook that
+# started exactly PRE_WINDOW_SECONDS after a reconcile used to fail this way.
+# If the window does not fit, wait for the next reconcile and re-baseline on it.
+for attempt in 1 2 3; do
+  NOW=$(date -u +%s)
+  TIME_SINCE_LAST_RECONCILE=$((NOW - T1))
+  echo "Time since last reconcile: ${TIME_SINCE_LAST_RECONCILE}s"
+  if (( TIME_SINCE_LAST_RECONCILE + PRE_WINDOW_SECONDS <= NEXT_RECONCILE_SECONDS - RECONCILE_MARGIN )); then
+    break
   fi
-  
-  # Get the new baseline
-  LR=$(get_lr)
+  if [[ "$attempt" -eq 3 ]]; then
+    echo "ERROR: could not fit a ${PRE_WINDOW_SECONDS}s window before the next reconcile"
+    kubectl $NS_ARG describe "$RESOURCE_KIND" "$NAME" || true
+    exit 4
+  fi
+
+  echo "A ${PRE_WINDOW_SECONDS}s window would reach the next reconcile; waiting for it to re-baseline..."
+  WAIT_FOR_NEXT=$((T1 + NEXT_RECONCILE_SECONDS - NOW))
+  if [[ "$WAIT_FOR_NEXT" -gt 0 ]]; then
+    sleep "$WAIT_FOR_NEXT"
+  fi
+  # Poll for the new reconcile rather than assume it happened on the second.
+  for _ in $(seq 1 "$NEXT_RECONCILE_SECONDS"); do
+    LR_NEW=$(get_lr)
+    if [[ -n "$LR_NEW" && "$LR_NEW" != "$LR" ]]; then
+      break
+    fi
+    sleep 1
+  done
+  if [[ -z "${LR_NEW:-}" || "$LR_NEW" == "$LR" ]]; then
+    echo "FAIL: LastReconcileTime did not advance past $LR while waiting to re-baseline"
+    kubectl $NS_ARG describe "$RESOURCE_KIND" "$NAME" || true
+    exit 5
+  fi
+  LR="$LR_NEW"
   T1=$(to_epoch "$LR")
   echo "New baseline established: $LR (epoch: $T1)"
-fi
+done
 
 echo "Sleeping $PRE_WINDOW_SECONDS seconds (should NOT see a new reconcile yet)"
 sleep $PRE_WINDOW_SECONDS
