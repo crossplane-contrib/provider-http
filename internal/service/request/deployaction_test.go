@@ -362,3 +362,103 @@ func TestDeployAction(t *testing.T) {
 		})
 	}
 }
+
+// TestDeployActionHTTPErrorStatus covers issue #197: an HTTP error response on
+// CREATE, UPDATE or REMOVE must be returned as an error so the managed
+// reconciler retries with its backoff and reports it, rather than taking the
+// action as done. A 404 on REMOVE means the resource is already gone.
+func TestDeployActionHTTPErrorStatus(t *testing.T) {
+	newCR := func(allowed []int) *v1alpha2.Request {
+		return &v1alpha2.Request{
+			ObjectMeta: v1.ObjectMeta{Name: "test-request", Namespace: "testns"},
+			Spec: v1alpha2.RequestSpec{
+				ForProvider: v1alpha2.RequestParameters{
+					Payload:            v1alpha2.Payload{Body: testBody, BaseUrl: testURL},
+					AllowedStatusCodes: allowed,
+					Mappings: []v1alpha2.Mapping{
+						{Action: "CREATE", Method: "PUT", Body: ".payload.body", URL: ".payload.baseUrl"},
+						{Action: "UPDATE", Method: "PUT", Body: ".payload.body", URL: ".payload.baseUrl"},
+						{Action: "REMOVE", Method: "DELETE", URL: ".payload.baseUrl"},
+					},
+				},
+			},
+		}
+	}
+
+	cases := map[string]struct {
+		action     string
+		statusCode int
+		allowed    []int
+		wantErr    error
+		wantFailed int32
+	}{
+		"CreateConflictIsAnError": {
+			action: "CREATE", statusCode: 409,
+			wantErr: errors.Errorf(errHTTPErrorStatus, "CREATE", 409), wantFailed: 1,
+		},
+		"UpdateConflictIsAnError": {
+			action: "UPDATE", statusCode: 409,
+			wantErr: errors.Errorf(errHTTPErrorStatus, "UPDATE", 409), wantFailed: 1,
+		},
+		"CreateServerErrorIsAnError": {
+			action: "CREATE", statusCode: 500,
+			wantErr: errors.Errorf(errHTTPErrorStatus, "CREATE", 500), wantFailed: 1,
+		},
+		"CreateAllowedStatusCodeIsNotAnError": {
+			action: "CREATE", statusCode: 409, allowed: []int{409},
+		},
+		"RemoveConflictIsAnError": {
+			action: "REMOVE", statusCode: 409,
+			wantErr: errors.Errorf(errHTTPErrorStatus, "REMOVE", 409), wantFailed: 1,
+		},
+		"RemoveServerErrorIsAnError": {
+			action: "REMOVE", statusCode: 500,
+			wantErr: errors.Errorf(errHTTPErrorStatus, "REMOVE", 500), wantFailed: 1,
+		},
+		"RemoveNotFoundIsNotAnError": {
+			// Already gone: the deletion achieved what it was for.
+			action: "REMOVE", statusCode: 404, wantFailed: 1,
+		},
+		"CreateNotFoundIsAnError": {
+			action: "CREATE", statusCode: 404,
+			wantErr: errors.Errorf(errHTTPErrorStatus, "CREATE", 404), wantFailed: 1,
+		},
+		"CreateSuccessIsNotAnError": {
+			action: "CREATE", statusCode: 201,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cr := newCR(tc.allowed)
+			svcCtx := service.NewServiceContext(
+				context.Background(),
+				&test.MockClient{
+					MockGet:          test.NewMockGetFn(nil),
+					MockStatusUpdate: test.NewMockSubResourceUpdateFn(nil),
+				},
+				logging.NewNopLogger(),
+				&MockHttpClient{
+					MockSendRequest: func(ctx context.Context, method string, url httpClient.Data, body httpClient.Data, headers httpClient.Data, tlsConfigData *httpClient.TLSConfigData) (httpClient.HttpDetails, error) {
+						return httpClient.HttpDetails{
+							HttpResponse: httpClient.HttpResponse{StatusCode: tc.statusCode, Body: `{"error":"lock-denied"}`, Headers: testHeaders},
+							HttpRequest:  httpClient.HttpRequest{Method: method, URL: testURL, Body: testBody},
+						}, nil
+					},
+				},
+				nil,
+			)
+
+			err := DeployAction(svcCtx, service.NewRequestCRContext(cr), tc.action)
+			if diff := cmp.Diff(tc.wantErr, err, test.EquateErrors()); diff != "" {
+				t.Errorf("DeployAction(%s, %d): -want error, +got error:\n%s", tc.action, tc.statusCode, diff)
+			}
+			if cr.Status.Failed != tc.wantFailed {
+				t.Errorf("DeployAction(%s, %d): status.failed = %d, want %d", tc.action, tc.statusCode, cr.Status.Failed, tc.wantFailed)
+			}
+			if cr.Status.Response.StatusCode != tc.statusCode {
+				t.Errorf("DeployAction(%s, %d): status.response.statusCode = %d", tc.action, tc.statusCode, cr.Status.Response.StatusCode)
+			}
+		})
+	}
+}

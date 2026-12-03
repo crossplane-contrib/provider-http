@@ -1,0 +1,59 @@
+apiVersion: http.m.crossplane.io/v1alpha2
+kind: Request
+metadata:
+  name: lock-denied-retry-namespaced
+  namespace: default
+  annotations:
+    # Issue #197: an HTTP error on CREATE/UPDATE/REMOVE must be reported as an
+    # error. The test server refuses the first PUT of each body "revision", and
+    # the first DELETE, with 409 lock-denied. The hook times the retry for the
+    # CREATE and for an UPDATE it drives by bumping the revision, then deletes
+    # a copy of this resource on its own lock and asserts the refused DELETE
+    # surfaced as a warning. This resource is left for uptest's own steps.
+    uptest.upbound.io/post-assert-hook: ./test/hooks/verify-lock-denied-retry.sh
+    # Bare seconds. Covers the hook's UPDATE wait, which outlasts one --poll
+    # interval. Max-wins across examples.
+    uptest.upbound.io/timeout: "1500"
+    uptest.upbound.io/conditions: "Ready,Synced"
+spec:
+  forProvider:
+    insecureSkipTLSVerify: true
+    waitTimeout: 5m
+    headers:
+      Content-Type:
+        - application/json
+      Authorization:
+        - "Bearer {{ auth:default:token }}"
+    payload:
+      # Own lock id: the hook counts PUTs to this path in the shared log.
+      baseUrl: http://test-server.default.svc.cluster.local/v1/locks/namespaced-retry
+      # Plain JSON: the hook bumps .revision with jq.
+      body: |
+        {
+          "name": "lock-namespaced-retry",
+          "revision": "1"
+        }
+    mappings:
+      # CREATE is a PUT, as on a device that takes a configuration by path.
+      - action: CREATE
+        method: PUT
+        body: .payload.body
+        url: .payload.baseUrl
+
+      - action: OBSERVE
+        url: .payload.baseUrl
+
+      - action: UPDATE
+        method: PUT
+        body: .payload.body
+        url: .payload.baseUrl
+
+      - action: REMOVE
+        url: .payload.baseUrl
+
+    expectedResponseCheck:
+      type: DEFAULT
+
+  providerConfigRef:
+    name: http-conf-namespaced
+    kind: ProviderConfig
