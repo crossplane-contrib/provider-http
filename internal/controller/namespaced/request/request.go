@@ -60,7 +60,7 @@ const (
 )
 
 // Setup adds a controller that reconciles namespaced Request managed resources.
-func Setup(mgr ctrl.Manager, o controller.Options, timeout time.Duration) error {
+func Setup(mgr ctrl.Manager, o controller.Options, timeout, pollJitter time.Duration) error {
 	name := managed.ControllerName(v1alpha2.RequestGroupKind)
 
 	reconcilerOptions := []managed.ReconcilerOption{
@@ -74,6 +74,16 @@ func Setup(mgr ctrl.Manager, o controller.Options, timeout time.Duration) error 
 		managed.WithPollInterval(o.PollInterval),
 		managed.WithTimeout(timeout),
 		managed.WithRecorder(event.NewAPIRecorder(mgr.GetEventRecorderFor(name))),
+	}
+
+	if pollJitter > 0 {
+		// A poll-interval annotation at or below the jitter could make the jittered interval
+		// zero or negative, and controller-runtime does not requeue when RequeueAfter <= 0.
+		// A floor of twice the jitter keeps the jittered interval at least as long as the jitter.
+		reconcilerOptions = append(reconcilerOptions,
+			managed.WithPollJitterHook(pollJitter),
+			managed.WithMinPollInterval(2*pollJitter),
+		)
 	}
 
 	if o.Features.Enabled(feature.EnableBetaManagementPolicies) {

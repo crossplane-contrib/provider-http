@@ -31,7 +31,7 @@ import (
 
 // Setup adds a controller that reconciles ProviderConfigs by accounting for
 // their current usage.
-func Setup(mgr ctrl.Manager, o controller.Options, timeout time.Duration) error {
+func Setup(mgr ctrl.Manager, o controller.Options, timeout, pollJitter time.Duration) error {
 	name := providerconfig.ControllerName(v1alpha2.ProviderConfigGroupKind)
 
 	of := resource.ProviderConfigKinds{

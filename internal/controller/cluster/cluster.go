@@ -32,13 +32,13 @@ import (
 
 // Setup creates all cluster-scoped http controllers with the supplied logger and adds them to
 // the supplied manager.
-func Setup(mgr ctrl.Manager, o controller.Options, timeout time.Duration) error {
-	for _, setup := range []func(ctrl.Manager, controller.Options, time.Duration) error{
+func Setup(mgr ctrl.Manager, o controller.Options, timeout, pollJitter time.Duration) error {
+	for _, setup := range []func(ctrl.Manager, controller.Options, time.Duration, time.Duration) error{
 		config.Setup,
 		disposablerequest.Setup,
 		request.Setup,
 	} {
-		if err := setup(mgr, o, timeout); err != nil {
+		if err := setup(mgr, o, timeout, pollJitter); err != nil {
 			return err
 		}
 	}
@@ -46,21 +46,21 @@ func Setup(mgr ctrl.Manager, o controller.Options, timeout time.Duration) error 
 }
 
 // SetupGated creates all cluster-scoped http controllers with SafeStart capability (controllers start as their CRDs appear)
-func SetupGated(mgr ctrl.Manager, o controller.Options, timeout time.Duration) error {
+func SetupGated(mgr ctrl.Manager, o controller.Options, timeout, pollJitter time.Duration) error {
 	o.Gate.Register(func() {
-		if err := config.Setup(mgr, o, timeout); err != nil {
+		if err := config.Setup(mgr, o, timeout, pollJitter); err != nil {
 			panic(err)
 		}
 	}, httpv1alpha1.ProviderConfigGroupVersionKind)
 
 	o.Gate.Register(func() {
-		if err := disposablerequest.Setup(mgr, o, timeout); err != nil {
+		if err := disposablerequest.Setup(mgr, o, timeout, pollJitter); err != nil {
 			panic(err)
 		}
 	}, clusterdisposablerequestv1alpha2.DisposableRequestGroupVersionKind)
 
 	o.Gate.Register(func() {
-		if err := request.Setup(mgr, o, timeout); err != nil {
+		if err := request.Setup(mgr, o, timeout, pollJitter); err != nil {
 			panic(err)
 		}
 	}, clusterrequestv1alpha2.RequestGroupVersionKind)
