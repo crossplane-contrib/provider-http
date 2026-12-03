@@ -28,12 +28,12 @@ import (
 
 // Setup creates all http controllers (both cluster and namespaced) with the supplied logger and adds them to
 // the supplied manager.
-func Setup(mgr ctrl.Manager, o controller.Options, timeout time.Duration) error {
-	for _, setup := range []func(ctrl.Manager, controller.Options, time.Duration) error{
+func Setup(mgr ctrl.Manager, o controller.Options, timeout, pollJitter time.Duration) error {
+	for _, setup := range []func(ctrl.Manager, controller.Options, time.Duration, time.Duration) error{
 		cluster.Setup,
 		namespaced.Setup,
 	} {
-		if err := setup(mgr, o, timeout); err != nil {
+		if err := setup(mgr, o, timeout, pollJitter); err != nil {
 			return err
 		}
 	}
@@ -41,12 +41,12 @@ func Setup(mgr ctrl.Manager, o controller.Options, timeout time.Duration) error 
 }
 
 // SetupGated creates all http controllers with SafeStart capability (controllers start as their CRDs appear)
-func SetupGated(mgr ctrl.Manager, o controller.Options, timeout time.Duration) error {
-	for _, setup := range []func(ctrl.Manager, controller.Options, time.Duration) error{
+func SetupGated(mgr ctrl.Manager, o controller.Options, timeout, pollJitter time.Duration) error {
+	for _, setup := range []func(ctrl.Manager, controller.Options, time.Duration, time.Duration) error{
 		cluster.SetupGated,
 		namespaced.SetupGated,
 	} {
-		if err := setup(mgr, o, timeout); err != nil {
+		if err := setup(mgr, o, timeout, pollJitter); err != nil {
 			return err
 		}
 	}

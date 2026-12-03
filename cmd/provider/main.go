@@ -62,6 +62,7 @@ func main() {
 		timeout                  = app.Flag("timeout", "Controls how long http requests may take before they are failed.").Default("10m").Duration()
 		syncInterval             = app.Flag("sync", "How often all resources will be double-checked for drift from the desired state.").Short('s').Default("1h").Duration()
 		pollInterval             = app.Flag("poll", "How often individual resources will be checked for drift from the desired state").Default("1m").Duration()
+		pollJitter               = app.Flag("poll-jitter", "If non-zero, randomizes each poll interval by up to this value so resources are not all checked at once. Must be less than --poll.").Default("0s").Duration()
 		maxReconcileRate         = app.Flag("max-reconcile-rate", "The global maximum rate per second at which resources may checked for drift from the desired state.").Default("10").Int()
 		enableManagementPolicies = app.Flag("enable-management-policies", "Enable support for Management Policies.").Default("true").Envar("ENABLE_MANAGEMENT_POLICIES").Bool()
 		pollStateMetricInterval  = app.Flag("poll-state-metric", "State metric recording interval").Default("5s").Duration()
@@ -71,6 +72,9 @@ func main() {
 		// namespace = app.Flag("namespace", "Namespace used to set as default scope in default secret store config.").Default("crossplane-system").Envar("POD_NAMESPACE").String()
 	)
 	kingpin.MustParse(app.Parse(os.Args[1:]))
+	if *pollJitter < 0 || *pollJitter >= *pollInterval {
+		kingpin.Fatalf("--poll-jitter (%s) must be non-negative and less than --poll (%s)", *pollJitter, *pollInterval)
+	}
 
 	zl := zap.New(zap.UseDevMode(*debug))
 	log := logging.NewLogrLogger(zl.WithName("provider-http"))
@@ -166,10 +170,10 @@ func main() {
 			Groups: []string{clusterv1alpha1.Group, namespacedv1alpha2.Group},
 		}
 		kingpin.FatalIfError(customresourcesgate.Setup(mgr, gateOpts), "Cannot setup CRD gate controller")
-		kingpin.FatalIfError(httpcontrollers.SetupGated(mgr, o, *timeout), "Cannot setup provider controllers")
+		kingpin.FatalIfError(httpcontrollers.SetupGated(mgr, o, *timeout, *pollJitter), "Cannot setup provider controllers")
 	} else {
 		log.Info("Provider has missing RBAC permissions for watching CRDs, controller SafeStart capability will be disabled")
-		kingpin.FatalIfError(httpcontrollers.Setup(mgr, o, *timeout), "Cannot setup provider controllers")
+		kingpin.FatalIfError(httpcontrollers.Setup(mgr, o, *timeout, *pollJitter), "Cannot setup provider controllers")
 	}
 
 	kingpin.FatalIfError(mgr.Start(ctrl.SetupSignalHandler()), "Cannot start controller manager")

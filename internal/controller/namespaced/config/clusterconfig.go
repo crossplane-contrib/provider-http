@@ -31,7 +31,7 @@ import (
 
 // SetupCluster adds a controller that reconciles ClusterProviderConfigs by accounting for
 // their current usage.
-func SetupCluster(mgr ctrl.Manager, o controller.Options, timeout time.Duration) error {
+func SetupCluster(mgr ctrl.Manager, o controller.Options, timeout, pollJitter time.Duration) error {
 	name := providerconfig.ControllerName(v1alpha2.ClusterProviderConfigGroupKind)
 
 	// Every MR in this provider is namespaced, so its usage record is always a namespaced
